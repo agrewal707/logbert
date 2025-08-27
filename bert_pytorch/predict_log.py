@@ -381,7 +381,7 @@ class Predictor:
             pickle.dump(test_normal_results, f)
 
         print("Saving test abnormal results")
-        with open(self.model_dir + "test_abnormal_results", "wb") as f:
+        with open(self.output_dir + "test_abnormal_results", "wb") as f:
             pickle.dump(test_abnormal_results, f)
 
         print("Saving test normal errors")
@@ -389,7 +389,7 @@ class Predictor:
             pickle.dump(test_normal_errors, f)
 
         print("Saving test abnormal results")
-        with open(self.model_dir + "test_abnormal_errors.pkl", "wb") as f:
+        with open(self.output_dir + "test_abnormal_errors.pkl", "wb") as f:
             pickle.dump(test_abnormal_errors, f)
 
         best_th, best_seq_th, FP, TP, TN, FN, P, R, F1 = find_best_threshold(
