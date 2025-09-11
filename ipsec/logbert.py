@@ -13,13 +13,13 @@ from logdeep.tools.utils import *
 options = dict()
 options["device"] = "cuda" if torch.cuda.is_available() else "cpu"
 
-options["window_size"] = 128
+options["window_size"] = 32
 options["adaptive_window"] = True
-options["seq_len"] = 128
-options["max_len"] = 128  # for position embedding
+options["seq_len"] = 32
+options["max_len"] = 32  # for position embedding
 options["min_len"] = 4
 
-options["mask_ratio"] = 0.75
+options["mask_ratio"] = 0.65
 
 options["train_ratio"] = 1
 options["valid_ratio"] = 0.1
@@ -55,7 +55,7 @@ options["cuda_devices"] = None
 options["log_freq"] = None
 
 # predict
-options["num_candidates"] = 15
+options["num_candidates"] = 4
 options["gaussian_mean"] = 0
 options["gaussian_std"] = 1
 
@@ -72,10 +72,16 @@ if __name__ == "__main__":
     train_parser.set_defaults(mode="train")
     train_parser.add_argument("-f", "--file", type=str, required=True)
 
-    predict_parser = subparsers.add_parser("predict")
-    predict_parser.set_defaults(mode="predict")
+    predict_parser = subparsers.add_parser("test")
+    predict_parser.set_defaults(mode="test")
     predict_parser.add_argument("-f", "--train-file", type=str, required=True)
     predict_parser.add_argument("-t", "--test-file", type=str, required=True)
+
+    predict_parser = subparsers.add_parser("show")
+    predict_parser.set_defaults(mode="show")
+    predict_parser.add_argument("-f", "--train-file", type=str, required=True)
+    predict_parser.add_argument("-t", "--test-file", type=str, required=True)
+    predict_parser.add_argument("-s", "--seq-threshold", type=float, required=True)
 
     vocab_parser = subparsers.add_parser("vocab")
     vocab_parser.set_defaults(mode="vocab")
@@ -96,7 +102,7 @@ if __name__ == "__main__":
         options["scale_path"] = options["model_dir"] + "scale.pkl"
         Trainer(options).train()
 
-    elif args.mode == "predict":
+    elif args.mode == "test":
         args.train_file = os.path.basename(args.train_file)
         options["normal_dir"] = './output/' + args.train_file + '/'
         options["model_dir"] = options["normal_dir"] + 'bert/'
@@ -109,6 +115,19 @@ if __name__ == "__main__":
         options["output_dir"] = './output/' + args.test_file + '/'
         options["test_anomaly_path"] = options["output_dir"] + "test"
         Predictor(options).predict()
+
+    elif args.mode == "show":
+        args.train_file = os.path.basename(args.train_file)
+        options["normal_dir"] = './output/' + args.train_file + '/'
+        options["model_dir"] = options["normal_dir"] + 'bert/'
+        options["model_path"] = options["model_dir"] + "best_bert.pth"
+        options["vocab_path"] = options["normal_dir"] + "vocab.pkl"
+        options["scale_path"] = options["model_dir"] + "scale.pkl"
+
+        args.test_file = os.path.basename(args.test_file)
+        options["output_dir"] = './output/' + args.test_file + '/'
+        options["test_anomaly_path"] = options["output_dir"] + "show"
+        Predictor(options).show(args.seq_threshold)
 
     elif args.mode == "vocab":
         args.file = os.path.basename(args.file)

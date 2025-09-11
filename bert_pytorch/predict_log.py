@@ -7,10 +7,13 @@ import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
+import pandas as pd
+
 from bert_pytorch.dataset import LogDataset
 from bert_pytorch.dataset import WordVocab
 from bert_pytorch.dataset.sample import fixed_window
 
+import csv
 
 def compute_anomaly_bool_np(results: Dict[str, np.ndarray], params, seq_threshold=0.5):
     res = np.zeros(len(results["undetected_tokens"]), dtype=bool)
@@ -56,12 +59,13 @@ def compute_anomaly(results, params, seq_threshold=0.5):
         if (
             (
                 is_logkey
-                and seq_res["undetected_tokens"]
-                > seq_res["masked_tokens"] * seq_threshold
+                and
+                seq_res["undetected_tokens"] > seq_res["masked_tokens"] * seq_threshold
             )
             or (
                 is_time
-                and seq_res["num_error"] > seq_res["masked_tokens"] * seq_threshold
+                and
+                seq_res["num_error"] > seq_res["masked_tokens"] * seq_threshold
             )
             or (params["hypersphere_loss_test"] and seq_res["deepSVDD_label"])
         ):
@@ -99,8 +103,10 @@ def find_best_threshold(
             continue
         FP, TP, TN, FN, P, R, F1 = res
 
+        print(f"Thres:{seq_th:0.2f} FP:{FP:>4d} TP:{TP:>4d} TN:{TN:>4d} FN: {FN:>4d} P:{P:>6.2f} R:{R:6.2f} F1:{F1:>6.2f}")
+
         if F1 > best_result[-1]:
-            best_result = [0, seq_th, FP, TP, TN, FN, P, R, F1]
+            best_result = [seq_th, FP, TP, TN, FN, P, R, F1]
     return best_result
 
 
@@ -146,14 +152,15 @@ class Predictor:
 
     def detect_logkey_anomaly(self, masked_output, masked_label):
         num_undetected_tokens = 0
-        output_maskes = []
+        output_seq = []
         for i, token in enumerate(masked_label):
-            # output_maskes.append(torch.argsort(-masked_output[i])[:30].cpu().numpy()) # extract top 30 candidates for mask labels
+            # extract top predicted candidate for masked label
+            output_seq.append(torch.argsort(-masked_output[i])[:self.num_candidates].cpu().numpy())
 
             if token not in torch.argsort(-masked_output[i])[: self.num_candidates]:
                 num_undetected_tokens += 1
 
-        return num_undetected_tokens, [output_maskes, masked_label.cpu().numpy()]
+        return num_undetected_tokens, [output_seq, masked_label.cpu().numpy()]
 
     def detect_logkey_anomaly_vectorized(self, masked_output, masked_label, valid_mask):
         # shape (B, N, num_candidates)
@@ -201,8 +208,8 @@ class Predictor:
         test_len = list(map(len, log_seqs))
         test_sort_index = np.argsort(-1 * np.array(test_len))
 
-        log_seqs = log_seqs[test_sort_index]
-        tim_seqs = tim_seqs[test_sort_index]
+        #log_seqs = log_seqs[test_sort_index]
+        #tim_seqs = tim_seqs[test_sort_index]
 
         print(f"{file_path} size: {len(log_seqs)}")
         return log_seqs, tim_seqs
@@ -251,6 +258,8 @@ class Predictor:
             num_workers=self.num_workers,
             collate_fn=seq_dataset.collate_fn,
         )
+
+        seqid = 0
 
         for idx, data in enumerate(data_loader):
             data = {key: value.to(self.device) for key, value in data.items()}
@@ -309,11 +318,23 @@ class Predictor:
                     # if dist > 0.25:
                     #     pass
 
-                if idx < 10 or idx % 1000 == 0:
+                bert_token = ""
+                for ti, id in enumerate(data["bert_label"][i]):
+                    if ti == 0:
+                        continue
+                    if id != 0:
+                        bert_token += vocab.itos[id.item()]+" "
+                    else:
+                        bert_token += vocab.itos[data["bert_input"][i][ti]]+" "
+
+                #if idx < 10 or idx % 1 == 0:
+                if seq_results["undetected_tokens"] > 0:
+                    print(bert_token)
                     print(
-                        "{}, {} time anomalies, {} undetected_tokens, {} masked_tokens, "
-                        "{} logkeys total {} deepSVDD_label".format(
+                        "{}, {} {} time anomalies, {} undetected_tokens, {} masked_tokens, "
+                        "{} logkeys total {} deepSVDD_label\n".format(
                             file_path,
+                            seqid,
                             seq_results["num_error"],
                             seq_results["undetected_tokens"],
                             seq_results["masked_tokens"],
@@ -321,16 +342,17 @@ class Predictor:
                             seq_results["deepSVDD_label"],
                         )
                     )
+                seqid += 1
                 total_results.append(seq_results)
 
         # for time
         # return total_results, total_errors
 
         # for logkey
-        # return total_results, output_results
+        return total_results, output_results
 
         # for hypersphere distance
-        return total_results, output_cls
+        #return total_results, output_cls
 
     def get_params(self):
         return {
@@ -367,32 +389,48 @@ class Predictor:
             # self.center = self.center.view(1,-1)
 
         print("test normal predicting")
-        test_normal_results, test_normal_errors = self.helper(
+        test_normal_results, test_normal_outputs = self.helper(
             model, self.normal_path, vocab, scale, error_dict
         )
 
         print("test abnormal predicting")
-        test_abnormal_results, test_abnormal_errors = self.helper(
+        test_abnormal_results, test_abnormal_outputs = self.helper(
             model, self.anomaly_path, vocab, scale, error_dict
         )
 
         print("Saving test normal results")
-        with open(self.model_dir + "test_normal_results", "wb") as f:
+        with open(self.output_dir + "test_normal_results", "wb") as f:
             pickle.dump(test_normal_results, f)
+
+        '''
+        print("Saving test normal outputs")
+        with open(self.output_dir + "test_normal_outputs", "w", newline='') as f:
+            writer = csv.writer(f, delimiter=' ')
+            for seq in test_normal_outputs:
+                writer.writerow([vocab.itos[x[0]] for x in seq[0]])
+        '''
 
         print("Saving test abnormal results")
         with open(self.output_dir + "test_abnormal_results", "wb") as f:
             pickle.dump(test_abnormal_results, f)
 
-        print("Saving test normal errors")
-        with open(self.model_dir + "test_normal_errors.pkl", "wb") as f:
-            pickle.dump(test_normal_errors, f)
+        '''
+        print("Saving test abnormal outputs")
+        with open(self.output_dir + "test_abnormal_outputs", "w", newline='') as f:
+            writer = csv.writer(f, delimiter=' ')
+            for seq in test_abnormal_outputs:
+                writer.writerow([vocab.itos[x[0]] for x in seq[0]])
+        '''
 
-        print("Saving test abnormal results")
-        with open(self.output_dir + "test_abnormal_errors.pkl", "wb") as f:
-            pickle.dump(test_abnormal_errors, f)
+        #print("Saving test normal errors")
+        #with open(self.model_dir + "test_normal_errors.pkl", "wb") as f:
+        #    pickle.dump(test_normal_errors, f)
 
-        best_th, best_seq_th, FP, TP, TN, FN, P, R, F1 = find_best_threshold(
+        #print("Saving test abnormal errors")
+        #with open(self.output_dir + "test_abnormal_errors.pkl", "wb") as f:
+        #    pickle.dump(test_abnormal_errors, f)
+
+        best_seq_th, FP, TP, TN, FN, P, R, F1 = find_best_threshold(
             test_normal_results,
             test_abnormal_results,
             params=self.get_params(),
@@ -401,11 +439,46 @@ class Predictor:
         )
 
         print(
-            "best threshold: {}, best threshold ratio: {}".format(best_th, best_seq_th)
+            "best threshold ratio: {:.2f}".format(best_seq_th)
         )
         print("TP: {}, TN: {}, FP: {}, FN: {}".format(TP, TN, FP, FN))
         print(
             "Precision: {:.2f}%, Recall: {:.2f}%, F1-measure: {:.2f}%".format(P, R, F1)
         )
+        elapsed_time = time.time() - start_time
+        print("elapsed_time: {}".format(elapsed_time))
+
+        for seq_id, seq_res in enumerate(test_normal_results):
+            if seq_res["undetected_tokens"] > seq_res["masked_tokens"] * best_seq_th:
+                print(f"FALSE POSITIVE: SEQ#{seq_id}")
+
+        for seq_id, seq_res in enumerate(test_abnormal_results):
+            if seq_res["undetected_tokens"] > seq_res["masked_tokens"] * best_seq_th:
+                print(f"TRUE POSITIVE: SEQ#{seq_id}")
+
+    def show(self, seq_threshold):
+        model = torch.load(self.model_path, weights_only=False)
+        model.to(self.device)
+        model.eval()
+        print("model_path: {}".format(self.model_path))
+
+        start_time = time.time()
+        vocab = WordVocab.load_vocab(self.vocab_path)
+
+        print("show abnormal")
+        test_abnormal_results, test_abnormal_outputs = self.helper(
+            model, self.anomaly_path, vocab
+        )
+
+        df = pd.read_csv(self.anomaly_path + "_meta", sep='|')
+
+        for seq_id, seq_res in enumerate(test_abnormal_results):
+            if seq_res["undetected_tokens"] > seq_res["masked_tokens"] * seq_threshold:
+                print(f"ANOMALOUS SEQUENCE: {seq_id}:\n")
+                df1 = df[df["SeqId"] == seq_id]
+                for line in df1['Content']:
+                    print(line)
+                print("\n")
+
         elapsed_time = time.time() - start_time
         print("elapsed_time: {}".format(elapsed_time))

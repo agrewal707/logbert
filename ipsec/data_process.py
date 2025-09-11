@@ -16,22 +16,26 @@ from logdeep.dataset.session import sliding_window
 tqdm.pandas()
 pd.options.mode.chained_assignment = None
 
-def write_sequences(filename, df, features, templates_df):
+def write_sequences(filename, df):
     with open(filename, "w") as f:
         for _, row in df.iterrows():
-            for val in zip(*row[features]):
-                f.write(",".join([str(v) for v in val]) + " ")
+            for val in row['EventId']:
+                f.write(val + " ")
             f.write("\n")
 
-    with open(filename+"_debug", "w") as f:
-        for _, row in df.iterrows():
-            for val in row['EventId']:
-                f.write(templates_df.loc[val, 'EventTemplate'])
-                f.write("\n")
+    with open(filename+"_meta", "w") as f:
+        f.write("SeqId|Content|EventTemplate\n")
+        for seq_id, row in df.iterrows():
+            f.write(str(seq_id)+"|")
+            for event_id in row['EventId']:
+                f.write(event_id + " ")
+            f.write("\n")
+            for content,event_tmpl in zip(row['Content'],row['EventTemplate']):
+                f.write(str(seq_id)+"|"+content+"|"+event_tmpl+"\n")
             f.write("\n")
 
 def parse_log(input_dir, output_dir, log_file, parser_type):
-    log_format = '<Month> <Day> <Time> <Hostname> <process>: <Subsys> <Content>'  # ipsec log format
+    log_format = '<Label> <Month> <Day> <Time> <Hostname> <process>: <Subsys> <Content>'  # ipsec log format
     regex = [
         r"(0x)[0-9a-fA-F]+",  # hexadecimal
         r'\d+\.\d+\.\d+\.\d+',  # IP
@@ -79,7 +83,7 @@ def preprocess_logs(in_file, out_file):
     with open(in_file) as f:
         for line in f:
             line = line.rstrip()
-            if re.search('initiate|initiating|generating|sending|received|parsed|establishing|established|rekey|retransmits|interface|closed', line):
+            if re.search('Starting|initiate|initiating|generating|sending|received|parsed|establishing|established|deleting|deleted|rekey|retransmits|interface|closed', line):
                 lines.append(line+"\n")
 
     with open(out_file, "w") as f:
@@ -97,6 +101,62 @@ def preprocess_logs(in_file, out_file):
 #     return time_activity
 
 
+def line_sliding_window(raw_data, para):
+    """
+    split logs into sliding windows/session
+    :param raw_data: dataframe columns=[timestamp, label, eventid, time duration]
+    :param para:{window_size: lines, step_size: lines}
+    :return: dataframe columns=[eventids, time durations, label]
+    """
+    log_size = raw_data.shape[0]
+    label_data, time_data = raw_data.iloc[:, 1], raw_data.iloc[:, 0]
+    logkey_data, deltaT_data = raw_data.iloc[:, 2], raw_data.iloc[:, 3]
+    content_data = raw_data.iloc[:, 4]
+    template_data = raw_data.iloc[:, 5]
+
+    new_data = []
+    start_end_index_pair = []
+
+    start_index = 0
+    end_index = min(para["window_size"], log_size)
+
+    start_end_index_pair.append(tuple([start_index, end_index]))
+
+    # move the start and end index until next sliding window
+    num_session = 1
+    while end_index < log_size:
+        start_index = start_index + para["step_size"]
+        end_index = start_index + para["window_size"]
+
+        # when start_index == end_index, there are no lines in the window
+        if start_index != end_index:
+            start_end_index_pair.append(tuple([start_index, end_index]))
+
+        num_session += 1
+        if num_session % 1000 == 0:
+            print("process {} line window".format(num_session), end="\r")
+
+    for start_index, end_index in start_end_index_pair:
+        dt = deltaT_data[start_index:end_index].values
+        dt[0] = 0
+        new_data.append(
+            [
+                time_data[start_index:end_index].values,
+                max(label_data[start_index:end_index]),
+                logkey_data[start_index:end_index].values,
+                dt,
+                content_data[start_index:end_index].values,
+                template_data[start_index:end_index].values
+            ]
+        )
+
+    assert len(start_end_index_pair) == len(new_data)
+    print(
+        "there are %d instances (sliding windows) in this dataset\n"
+        % len(start_end_index_pair)
+    )
+    return pd.DataFrame(new_data, columns=raw_data.columns)
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers(required=True)
@@ -106,11 +166,15 @@ if __name__ == "__main__":
     train_parser = subparsers.add_parser("train")
     train_parser.set_defaults(mode="train")
     train_parser.add_argument("-f", "--file", type=str, required=True)
-    train_parser.add_argument('-tr', "--train-ratio", default=0.8, type=float, help="train ratio")
+    train_parser.add_argument('-tr', "--train-ratio", default=0.9, type=float, help="train ratio")
 
-    predict_parser = subparsers.add_parser("predict")
-    predict_parser.set_defaults(mode="predict")
+    predict_parser = subparsers.add_parser("test")
+    predict_parser.set_defaults(mode="test")
     predict_parser.add_argument("-f", "--file", type=str, required=True)
+
+    show_parser = subparsers.add_parser("show")
+    show_parser.set_defaults(mode="show")
+    show_parser.add_argument("-f", "--file", type=str, required=True)
 
     args = parser.parse_args()
     print(args)
@@ -136,29 +200,21 @@ if __name__ == "__main__":
 
     # data preprocess
     df["datetime"] = pd.to_datetime(df["Time"], format="%H:%M:%S")
-    df["Label"] = 0
     df["timestamp"] = df["datetime"].values.astype(np.int64) // 10 ** 9
     df["deltaT"] = df["datetime"].diff() / np.timedelta64(1, "s")
     df["deltaT"].fillna(0)
     # convert time to UTC timestamp
     # df['deltaT'] = df['datetime'].apply(lambda t: (t - pd.Timestamp("1970-01-01")) // pd.Timedelta('1s'))
 
-    # sampling with fixed window
-    # features = ["EventId", "deltaT"]
-    # target = "Label"
-    # sequences_df = sequences_df_transfer(df, features, target, "datetime", window_size=args.w)
-    # sequences_df.dropna(subset=[target], inplace=True)
-
     # sampling with sliding window
-    sequences_df = sliding_window(
-        df[["timestamp", "Label", "EventId", "deltaT"]],
+    sequences_df = line_sliding_window(
+        df[["timestamp", "Label", "EventId", "deltaT", "Content", "EventTemplate"]],
         para={"window_size": int(args.window_size), "step_size": int(args.step_size)},
     )
 
-    templates_df = pd.read_csv(templates_file, index_col=0)
-
     if args.mode == 'train':
-        # Train
+        # Training sequences
+        sequences_df = sequences_df[sequences_df["Label"] == 0]
         #sequences_df = sequences_df.sample(frac=1, random_state=12).reset_index(
         #    drop=True
         #)  # shuffle
@@ -166,15 +222,13 @@ if __name__ == "__main__":
         train_len = int(normal_len * args.train_ratio)
 
         train = sequences_df[:train_len]
-        write_sequences(os.path.join(output_dir, "train"), train, ["EventId"], templates_df)
+        write_sequences(os.path.join(output_dir, "train"), train)
 
         print("training size {}".format(train_len))
 
-        # Test Normal
+        # Normal Test sequences
         test = sequences_df[train_len:]
-        write_sequences(
-            os.path.join(output_dir, "test"), test, ["EventId"], templates_df
-        )
+        write_sequences(os.path.join(output_dir, "test"), test)
         print("test normal size {}".format(normal_len - train_len))
 
         del sequences_df
@@ -182,9 +236,13 @@ if __name__ == "__main__":
         del test
         gc.collect()
 
-    if args.mode == 'predict':
-        # Test Abnormal
-        write_sequences(
-            os.path.join(output_dir, "test"), sequences_df, ["EventId"], templates_df
-        )
+    if args.mode == 'test':
+        # Abnormal Test sequences
+        sequences_df = sequences_df[sequences_df["Label"] == 1]
+        write_sequences(os.path.join(output_dir, "test"), sequences_df)
+        print("test abnormal size {}".format(len(sequences_df)))
+
+    if args.mode == 'show':
+        # Abnormal Test sequences
+        write_sequences(os.path.join(output_dir, "show"), sequences_df)
         print("test abnormal size {}".format(len(sequences_df)))
